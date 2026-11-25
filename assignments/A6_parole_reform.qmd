@@ -2,6 +2,7 @@
 title: "Assignment 6: Parole Reform"
 subtitle: "MUSA 5080 · Fall 2026"
 author: "Jonah Fruchtman"
+date: today
 format:
   html:
     code-fold: show
@@ -405,37 +406,40 @@ rates_all %>%
 
 
 ```
-As can be seen in the chart above, both Sensitivity and Specifity approach each other as we raise the threshold towards 0.80. However, the Specificity for white, which asks of people not rearrested, how many did we leave alone, is always above Black. This indicates that when we account for race, our model is always more lenient towards white people and harsher towards Black people.
+As can be seen in the chart above, both Sensitivity and Specificity approach each other as we raise the threshold towards 0.80. However, the Specificity for white, which asks of people not rearrested, how many did we leave alone, is always above Black. This indicates that when we account for race, our model is always more lenient towards white people and harsher towards Black people.
 
 **5.3** Investigate at least two candidates by comparing their distributions by race. Possibilities include age, prior arrests, prison offense, and place (`puma`). Show your evidence with a table or chart for each.
 
 
-###
+```{r}
+train$Race       <- factor(train$Race)
+train$Dependents <- factor(train$Dependents,
+                           levels = c("0", "1", "2", "3 or more"))
+
+
 people3 <- tibble(
   Race               = factor(c("BLACK", "WHITE"),
-                              levels = train$Race),
+                              levels = levels(train$Race)),
   male               = c(1, 1),
   age_group          = factor(c("23-27", "23-27"),
-                              levels = train$age_group),
+                              levels = levels(train$age_group)),
   prison_years       = factor(c("Less than 1 year", "1-2 years"),
-                              levels = train$prison_years),
+                              levels = levels(train$prison_years)),
   prior_fel_arrests  = c(2, 2),
   prior_misd_arrests = c(1, 1),
   Condition_MH_SA    = c(TRUE, TRUE),
   Dependents         = factor(c("2", "2"),
-                              levels = train$Dependents),
-  offense            = factor(c("Violent/Non-Sex", "Violent/Non-Sex")
+                              levels = levels(train$Dependents)),
+  offense            = factor(c("Violent/Non-Sex", "Violent/Non-Sex"))
 )
 
 
-people3 <- people3 %>%
+peopletest <- people3 %>%
   mutate(pred = predict(race_fit, newdata = people3, type = "response"))
 
-people3 %>%
+peopletest %>%
   head(10)
-###
-
-[*I KEPT RECEIVING ERRORS FOR THIS SECTION. WILL CORRECT ASAP*]
+```
 
 
 # Part 6: Does it hold up in places it hasn't seen?
@@ -485,19 +489,6 @@ As can be seen in the plot above, as the share of Black parolees increases, PUMA
 If we were to put PUMA into the model as a predictor, it would make the model less race-blind as it would increase the False Positive rate for Black people.
 
 # Part 7: The memo
-
-Write a memo (**400–600 words**) to the Department of Community Supervision. It must:
-
-- **Use A:** people above a threshold get **more restrictive supervision** (more check-ins, electronic monitoring, faster revocation).
-- **Use B:** people above a threshold get **priority for reentry services** (housing assistance, job placement, a case manager).
-
-1. **Pick a threshold for Use A and a threshold for Use B**, and defend each using the cost of a false positive and a false negative *in that use*. Cite your own numbers from Parts 4 and 5.
-2. Tell them **whether "the model doesn't use race" means it treats Black and white parolees the same**, using your Part 5 results.
-3. End with one sentence: **"I would / would not deploy this for Use ___, unless ___."**
-
-Write to a deputy commissioner, not to a statistician. No code, no jargon you haven't explained.
-
-*Your memo:*
 
 TO: DEPUTY COMMISSIONER
 FROM: JONAH FRUCHTMAN
