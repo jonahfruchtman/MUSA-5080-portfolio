@@ -1,0 +1,1033 @@
+---
+title: "Final Project: Predicting Which Buildings Will Become Unsafe in Philadelphia"
+subtitle: "MUSA 5080 · Team assignment"
+author: "Team: Jonah, Luca, Rita, Ryska"
+date: last-modified
+format:
+  html:
+    toc: true
+    code-fold: show
+    code-summary: "Show code"
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+
+### Executive Summary
+
+Philadelphia has a rapidly aging housing stock, with many properties dating back over 100 years. Every year, the Department of Licenses & Inspections (L&I) labels hundreds of buildings as Unsafe, Imminently Dangerous, or Hazardous. By then, repairs are more expensive, neighbors and tenants are at risk, and some buildings end up being demolished. Today, L&I mostly reacts to complaints, so it usually finds these buildings after they have already become dangerous.
+
+Creating an early warning system for L&I could help them inspect high-risk buildings earlier and connect owners to repair programs before the building becomes dangerous. Our model is the first step of such an early warning system, as it predicts which properties with recent code violations are likely to be labeled Unsafe, Imminently Dangerous, or Hazardous in the next 2 years. 
+
+We began with choosing different time periods for training and testing. For training, the model learns from violations that happened in 2020-2021 to predict which buildings became unsafe in 2022-2023. For testing, we used violations from 2022-2023 to predict which building became unsafe in 2024-2025. We then checked the predictions against what really happened. We built property based data and only use "unsafe" properties that already have violation histories to predict which ones are likely to become unsafe in 2 years. Our final model includes variables such as properties' violation history, building characteristics from OPA data, neighborhood characteristics from ACS, proximity to crime, and property value. 
+
+For our final model, the AUC in the training is about 0.68 and 0.7 in the testing. The violation history gives a training AUC of 0.676, but adding other variables only raised it to 0.678. Because only 1.6% buildings became unsafe, we needed a low threshold. For the housing program, we prioritize individual owners because the city budget is limited and we assume companies are more likely to be able to afford repairs. Therefore, we choose 0.015 threshold for individual owners and a higher threshold (0.05) for companies. With these thresholds, the model catches 45% of unsafe buildings. Because false positives are high, this model should be used to offer help through repair assistance programs, not to fine property owners.
+
+
+## Part 0: Setup
+
+We wrote some helper tools to check missing values, download data from open data portals, save downloads, run 10 fold cross-validations, and create a log table to record the score of every model.
+
+```{r}
+#| label: setup
+#| echo: false
+library(tidyverse)
+library(tidycensus)
+library(sf)
+library(caret)
+library(pROC)
+library(spdep)
+library(nngeo)
+library(tigris)
+options(scipen = 999, tigris_use_cache = TRUE)
+options(timeout = 1200) 
+
+crs_projected <- 2272   
+dir.create("data", showWarnings = FALSE)
+```
+
+```{r}
+#| label: helpers
+
+# check NA
+check_na <- function(formula, df) {
+  vars <- all.vars(formula)
+  bad <- vars[sapply(vars, function(v) any(is.na(df[[v]])))]
+  if (length(bad) > 0) {
+    stop("These variables have NAs: ", paste(bad, collapse = ", "),
+         ". Fill them or choose another variable (Rule 1).")
+  }
+}
+
+# data
+carto_get <- function(sql, format = "csv") {
+  url <- paste0("https://phl.carto.com/api/v2/sql?format=", format,
+                "&q=", URLencode(str_squish(sql), reserved = TRUE))
+  tmp <- tempfile(fileext = paste0(".", format))
+  resp <- tryCatch(download.file(url, tmp, quiet = TRUE, mode = "wb"),
+                   error = function(e) e)
+  if (inherits(resp, "error")) stop("Carto request failed. Open this URL in a browser:\n", url)
+  if (format == "csv") read_csv(tmp, show_col_types = FALSE) else st_read(tmp, quiet = TRUE)
+}
+
+
+cached <- function(name, expr) {
+  path <- file.path("data", paste0(name, ".rds"))
+  if (file.exists(path)) return(readRDS(path))
+  out <- expr
+  saveRDS(out, path)
+  out
+}
+
+# 10-fold CV for a logistic model
+cv_glm <- function(formula, data) {
+  df <- if (inherits(data, "sf")) st_drop_geometry(data) else data
+  check_na(formula, df)
+  df$outcome_f <- factor(ifelse(df$became_unsafe == 1, "yes", "no"), levels = c("yes", "no"))
+  set.seed(5080)
+  train(update(formula, outcome_f ~ .), data = df,
+        method = "glm", family = "binomial", metric = "ROC",
+        trControl = trainControl(method = "cv", number = 10,
+                                 classProbs = TRUE,
+                                 summaryFunction = twoClassSummary,
+                                 savePredictions = "final"))
+}
+
+model_log <- tibble(model = character(), added = character(),
+                    cv_auc = numeric(), morans_i = numeric(),
+                    moran_p = numeric(), notes = character())
+```
+
+### Loading data
+
+We used 4 datasets from OpenDataPhilly: L&I code violations (our main dataset) and OPA property characteristics. We also used crime data and ACS for neighborhood characteristics.
+
+- L&I code violations
+(https://opendataphilly.org/datasets/licenses-and-inspections-code-violations/)
+This dataset records violations issued by the Department of Licenses and Inspections in reference to the Philadelphia Building Construction and Occupancy Code. L&I monitors building conditions in the City of Philadelphia and issues code violations ranging in severity. Each record is one violation, with its date, resolution date, case priority (such as Unsafe or Imminently Dangerous), and the owner's name. We used it to build both our predictors (violation history) and our outcome (becoming Unsafe, Imminently Dangerous, or Hazardous).
+
+- Philadelphia Properties and Assessment History (OPA)
+https://opendataphilly.org/datasets/philadelphia-properties-and-assessment-history
+Published by the Office of Property Assessment, this dataset contains property characteristic and assessment history for all properties in Philadelphia. We used two tables from it: the current property table (opa_properties_public) for year built, number of stories, livable area, and location, and the assessment history table (assessments) for each property's market value in the years before the cutoff. Note that the property table is a current snapshot: the assessment data updates nightly.
+
+- Crime Incidents
+https://opendataphilly.org/datasets/crime-incidents
+This dataset contains Philadelphia Police Department crime incidents from calendar year 2006 to present. We counted the crimes within 500 feet of each parcel in the two years before the cutoff.  
+
+- Philadelphia Neighborhoods
+https://opendataphilly.org/datasets/philadelphia-neighborhoods/
+This dataset contains neighborhood boundaries for 150+ neighborhoods in Philadelphia. We used it for the neighborhood fixed effect.
+
+- American Community Survey (ACS)
+We used 2022 ACS 5-year estimates at the census tract level to look at median household income, vacancy rate, poverty rate, and the share of Black residents. The share of Black residents was used in our equity analysis.
+
+#Important note:
+
+Our unit of analysis is a property, identified by its OPA account number. For most properties in Philadelphia, such as rowhouses, this is one building on one parcel. Condominium units have separate account numbers, so one building can appear as several properties.
+
+```{r}
+#| label: boundary
+phl_boundary <- counties(state = "PA", cb = TRUE, year = 2022) %>%
+  filter(NAME == "Philadelphia") %>%
+  st_transform(crs_projected)
+```
+
+```{r}
+#| label: load-raw
+#file.remove("data/violations.rds")
+
+viol_raw <- cached("violations", carto_get("
+  SELECT opa_account_num, casenumber, caseprioritydesc, violationcodetitle,
+         violationdate, violationresolutiondate, violationstatus, opa_owner,
+         ST_Y(the_geom) AS lat, ST_X(the_geom) AS lng
+  FROM violations
+  WHERE violationdate >= '2015-01-01'"))
+
+
+opa_raw <- cached("opa", carto_get("
+  SELECT parcel_number, year_built, category_code_description,
+         number_stories, total_livable_area,
+         ST_Y(the_geom) AS lat, ST_X(the_geom) AS lng
+  FROM opa_properties_public"))
+```
+
+In addition to the variables in the L&I dataset, we created a column called "company," which indicates whether a property is owned by a private entity. A property is coded as 1 if the owner name on any of its violation records contains words such as "LLC," "INC," or "CORP," and so on, and 0 otherwise.
+
+For building age, we set the year built to missing if it is before 1700 or after 2026, since the former are not realistic and the latter exist outside our training & testing time period. 
+
+```{r}
+#| label: clean-raw
+
+viol <- viol_raw %>%
+  filter(!is.na(opa_account_num)) %>%
+  mutate(violationdate = as.Date(violationdate),
+         violationresolutiondate = as.Date(violationresolutiondate),
+         company = grepl("LLC|INC|LTD|LP|CORP|ASSOC|COMP", toupper(opa_owner)))
+
+
+opa <- opa_raw %>%
+  mutate(year_built = suppressWarnings(as.numeric(year_built)),
+         year_built = if_else(year_built < 1700 | year_built > 2026, NA, year_built)) %>%
+  filter(!is.na(lat), !is.na(lng)) %>%
+  st_as_sf(coords = c("lng", "lat"), crs = 4326) %>%
+  st_transform(crs_projected)
+
+class(viol$opa_account_num)
+class(opa$parcel_number)
+```
+
+
+---
+
+## Part 1: Clean and Explore
+
+What we tried first: predicting demolitions
+
+Our first idea was to predict which buildings would be demolished. However, we dropped this idea because the number of demolitions fell sharply around 2020. A model trained on the years before 2020 would learn from a very different situation than today, and after 2020 there are too few demolitions to train a reliable model.
+
+
+Our outcome: becoming Unsafe, Imminently Dangerous, or Hazardous
+
+Instead, we predict whether a property will be designated Unsafe, Imminently Dangerous, or Hazardous by L&I in the next 2 years. The advantage of looking at unsafe violations rather than demolitions is that these designations are in the violations data itself, they happen much more often than demolitions, and they come earlier, when the building can still be repaired.
+
+First we check that the number of these designations is stable after 2020.
+
+```{r}
+#| label: unsafe-per-year
+viol %>%
+  filter(str_detect(toupper(caseprioritydesc), "UNSAFE|IMMINENT|HAZARDOUS")) %>%
+  count(year = as.numeric(format(violationdate, "%Y"))) %>%
+  filter(year <= 2025) %>%
+  ggplot(aes(x = year, y = n)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Unsafe / Imminently Dangerous / Hazardous Violations per Year",
+       x = "Year", y = "Number of violations") +
+  theme_minimal()
+
+
+viol %>% count(caseprioritydesc, sort = TRUE)
+```
+
+We explored the distribution of Unsafe, Imminently Dangerous, or Hazardous violations from 2015 to 2025. From 2015 to 2019, L&I labeled more than 10,000 of these label a year. The number dropped to about 6,000-7500 a year from 2020 and remained stable to 2025. In order to make our model more accurate to current conditions, we decided to use data after 2019.
+
+
+### Train and test periods
+
+We used different time windows and cutoffs for training and testing. For training, we looked at 2020-2021 violations to predict which buildings became unsafe in 2022-2023. For testing, we looked at 2022-2023 violations to predict which buildings became unsafe in 2024-2025.
+
+We split the data by time, rather than randomly, because this is how the city would actually use the model: at the start of a year, L&I would only know what happened in the past and would want to predict what happens next. Testing on a later period shows whether the model still works on data it has never seen.
+
+Each window uses two years of violation history and a two-year outcome period. We used two years, instead of one, because new unsafe designations are rare, and a longer outcome period gives the model more positive cases to learn from.
+
+The training outcome period ends on the same date the testing period begins (January 1, 2024). This means that, at the testing cutoff, all of the information used to train the model was already available. Features are only measured before each cutoff, and outcomes only after it, so the model never uses information from the period it is predicting.
+
+```{r}
+#| label: windows
+
+train_start  <- as.Date("2020-01-01")
+train_cutoff <- as.Date("2022-01-01")
+train_end    <- as.Date("2024-01-01")
+
+
+test_start  <- as.Date("2022-01-01")
+test_cutoff <- as.Date("2024-01-01")
+test_end    <- as.Date("2026-01-01")
+
+
+unsafe <- viol %>%
+  filter(str_detect(toupper(caseprioritydesc), "UNSAFE|IMMINENT|HAZARDOUS"))
+```
+
+### Violations by property
+
+We grouped the violation records by property (opa_account_number), so that each row was one property. For each property, we counted the total violations, the violations still open at the cutoff, and the days since the last violation. We also flagged properties with a vacant-property violation and properties owned by a company (LLC, Inc., etc.).
+
+Properties that were **already** unsafe before the cutoff were removed, because we want to predict **new** cases.
+
+```{r}
+#| label: parcel-train
+
+parcel_train <- viol %>%
+  filter(violationdate >= train_start, violationdate < train_cutoff) %>%
+  group_by(opa_account_num) %>%
+  summarise(
+    n_viol          = n(),
+    n_open          = sum(is.na(violationresolutiondate) | violationresolutiondate >= train_cutoff),
+    days_since_last = as.numeric(train_cutoff - max(violationdate)),
+    company         = as.integer(any(company, na.rm = TRUE))
+  )
+
+
+unsafe_before_train <- unsafe %>%
+  filter(violationdate < train_cutoff)
+
+
+#so that it turns unsafe during the window period
+unsafe_after_train <- unsafe %>%
+  filter(violationdate >= train_cutoff, violationdate < train_end) %>%
+  distinct(opa_account_num) %>%
+  mutate(became_unsafe = 1)
+
+parcel_train <- parcel_train %>%
+  filter(!opa_account_num %in% unsafe_before_train$opa_account_num) %>%
+  left_join(unsafe_after_train, by = "opa_account_num") %>%
+  mutate(became_unsafe = replace_na(became_unsafe, 0),
+         split = "train")
+```
+
+We did the same thing for the test period.
+
+```{r}
+#| label: parcel-test
+
+parcel_test <- viol %>%
+  filter(violationdate >= test_start, violationdate < test_cutoff) %>%
+  group_by(opa_account_num) %>%
+  summarise(
+    n_viol          = n(),
+    n_open          = sum(is.na(violationresolutiondate) | violationresolutiondate >= test_cutoff),
+    days_since_last = as.numeric(test_cutoff - max(violationdate)),
+    company         = as.integer(any(company, na.rm = TRUE))
+  )
+
+unsafe_before_test <- unsafe %>%
+  filter(violationdate < test_cutoff)
+
+unsafe_after_test <- unsafe %>%
+  filter(violationdate >= test_cutoff, violationdate < test_end) %>%
+  distinct(opa_account_num) %>%
+  mutate(became_unsafe = 1)
+
+parcel_test <- parcel_test %>%
+  filter(!opa_account_num %in% unsafe_before_test$opa_account_num) %>%
+  left_join(unsafe_after_test, by = "opa_account_num") %>%
+  mutate(became_unsafe = replace_na(became_unsafe, 0),
+         split = "test")
+
+all_parcels <- bind_rows(parcel_train, parcel_test)
+
+all_parcels %>%
+  count(split, became_unsafe) %>%
+  group_by(split) %>%
+  mutate(share = n / sum(n))
+```
+
+This leaves about 40,000 buildings with 635 new unsafe cases (1.6%) in training and 48,000 buildings with 620 new unsafe cases (1.3%) in testing. These numbers are much lower than L&I unsafe violation records (about 6,000 - 7,500) for three reasons:
+
+1. This data is property based (not violation based) and one property can have many violations. 
+
+2. We only counted new cases. We want to predict buildings that are about to become unsafe, not buildings that are already unsafe.
+
+3. We only included buildings that already had a violation on record. Many buildings are labeled unsafe on the first inspection, with no earlier violation. Our core question is: among properties that are already have violation, which ones are likely to become unsafe in 2 years? Therefore, the model cannot flag a building that has never been inspected.
+
+
+### Building characteristics
+
+We joined the OPA data to get the location and building information of each property.
+
+We used the building stories, building livable area (logged because it was slightly skewed), and building age (calculated at the cutoff year).
+
+```{r}
+#| label: add-building
+
+all_parcels <- all_parcels %>%
+  inner_join(as.data.frame(opa), by = c("opa_account_num" = "parcel_number")) %>%
+  st_as_sf()
+
+
+all_parcels <- all_parcels %>%
+  mutate(building_age = if_else(split == "train", 2022 - year_built, 2024 - year_built),
+         building_age = if_else(building_age < 0, NA, building_age),   # built after the cutoff
+         log_livable_area = log1p(total_livable_area))
+
+# fill NAs with the train median 
+age_NA <- median(all_parcels$building_age[all_parcels$split == "train"], na.rm = TRUE)
+all_parcels <- all_parcels %>% mutate(building_age = replace_na(building_age, age_NA))
+
+stories_NA <- median(all_parcels$number_stories[all_parcels$split == "train"], na.rm = TRUE)
+all_parcels <- all_parcels %>% mutate(number_stories = replace_na(number_stories, stories_NA))
+
+area_NA <- median(all_parcels$log_livable_area[all_parcels$split == "train"], na.rm = TRUE)
+all_parcels <- all_parcels %>% mutate(log_livable_area = replace_na(log_livable_area, area_NA))
+```
+
+
+### Exploring the data
+
+```{r}
+#| label: explore-map
+ggplot() +
+  geom_sf(data = phl_boundary, fill = NA, color = "grey30", linewidth = 0.5) +
+  geom_sf(data = all_parcels %>% filter(split == "train") %>% arrange(became_unsafe),
+          aes(color = factor(became_unsafe)), size = 0.3, alpha = 0.6) +
+  scale_color_manual(values = c("0" = "grey80", "1" = "red")) +
+  labs(title = "Parcels with violations, 2020-2021",
+       subtitle = "Red = became unsafe in 2022-2023",
+       color = "Became unsafe") +
+  theme_void()
+```
+
+The map shows that new unsafe cases appeared across most of the city, but they seem more common in West and Southwest Philadelphia and in parts of North Philadelphia, and less common in the Northeast. We later checked this more carefully by looking at the share of properties that became unsafe in each census tract.
+
+
+```{r}
+#| label: explore-plots
+train_df <- all_parcels %>%
+  filter(split == "train") %>%
+  st_drop_geometry()
+
+
+train_df %>%
+  mutate(viol_group = case_when(
+    n_viol == 1 ~ "1",
+    n_viol == 2 ~ "2",
+    n_viol <= 5 ~ "3-5",
+    TRUE ~ "6+"
+  )) %>%
+  group_by(viol_group) %>%
+  summarise(rate = mean(became_unsafe), n = n()) %>%
+  ggplot(aes(x = viol_group, y = rate)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Share Becoming Unsafe by Number of Violations",
+       x = "Number of violations (2020-2021)", y = "Share became unsafe") +
+  theme_minimal()
+
+
+
+train_df %>%
+  group_by(company) %>%
+  summarise(rate = mean(became_unsafe)) %>%
+  ggplot(aes(x = factor(company), y = rate)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Share Becoming Unsafe by Owner Type",
+       x = "Owned by a company", y = "Share became unsafe") +
+  theme_minimal()
+
+
+ggplot(train_df, aes(x = building_age, fill = factor(became_unsafe))) +
+  geom_density(alpha = 0.5) +
+  labs(title = "Building Age by Outcome",
+       x = "Building Age (years)", fill = "Became unsafe") +
+  theme_minimal()
+```
+
+While less than 1% of properties with one violation became unsafe, more than 3% of properties with 6+ violations became unsafe. This shows properties with more violations have a higher risk of becoming unsafe.
+
+Company-owned properties also became unsafe more often: over 2% of company-owned properties became unsafe, compared with less than 1.5% of other properties.
+
+Older buildings are more likely to became unsafe，but the graph alone cannot show us how big the effect is.
+
+---
+
+### Model 1: Violation history
+
+```{r}
+#| label: m1
+train_set <- all_parcels %>% filter(split == "train")
+
+f1 <- became_unsafe ~ n_viol + n_open + log1p(days_since_last) + company
+
+m1 <- glm(f1, data = train_set, family = binomial)
+summary(m1)
+
+coords_train <- st_coordinates(train_set)
+w_knn <- nb2listw(knn2nb(knearneigh(coords_train, k = 5)), style = "W")
+
+train_set$resid_m1 <- residuals(m1)
+
+mc <- moran.mc(train_set$resid_m1, w_knn, nsim = 499)
+mc$statistic
+mc$p.value
+
+model_log <- model_log %>%
+  add_row(model = "m1", added = "Violation history",
+          cv_auc = cv_glm(f1, train_set)$results$ROC,
+          morans_i = mc$statistic,
+          moran_p = mc$p.value,
+          notes = "violation counts, open violations, recency, company owner")
+
+model_log
+```
+
+The CV AUC for the `r model_log$added[model_log$model == "m1"]` model is `r round(model_log$cv_auc[model_log$model == "m1"], 3)`, and Moran's I is `r round(model_log$morans_i[model_log$model == "m1"], 3)`.
+
+In our first model, the number of open violations is a stronger predictor than the total number of violations. Each additional violation that was still open at the cutoff increases the odds of a property becoming unsafe by about 6% (odds ratio = e^0.060 ≈ 1.06). 
+
+Because open violations are part of the total, this means that, for two properties with the same number of open violations, having more violations that were already resolved does not add much risk. What matters is whether problems have been left unfixed, not how many times a property has been cited. 
+
+Company-owned properties have about 49% higher odds of becoming unsafe than other properties (odds ratio = e^0.396 ≈ 1.49). 
+
+### Model 2: Building characteristics
+
+We then added building age (and age squared), the number of stories, and the livable area (logged).
+
+```{r}
+#| label: m2
+f2 <- became_unsafe ~ n_viol + n_open + log1p(days_since_last) +  company +
+  building_age + I(building_age^2) + number_stories + log_livable_area
+
+m2 <- glm(f2, data = train_set, family = binomial)
+summary(m2)
+
+train_set$resid_m2 <- residuals(m2)
+
+mc <- moran.mc(train_set$resid_m2, w_knn, nsim = 499)
+mc$statistic
+mc$p.value
+
+model_log <- model_log %>%
+  add_row(model = "m2", added = "Building",
+          cv_auc = cv_glm(f2, train_set)$results$ROC,
+          morans_i = mc$statistic,
+          moran_p = mc$p.value,
+          notes = "+ age, stories, livable area")
+
+model_log
+```
+
+The CV AUC for the `r model_log$added[model_log$model == "m2"]` model is `r round(model_log$cv_auc[model_log$model == "m2"], 3)`, and Moran's I is `r round(model_log$morans_i[model_log$model == "m2"], 3)`. In our second model, building_age is the strongest predictor.
+
+
+## Part 2: Neighborhood and Spatial Variables
+
+### Model 3: Census tract (ACS)
+
+We added three neighborhood characteristics from the 2022 ACS 5-year estimates at the census tract level. Median household income and the poverty rate reflect whether residents and owners in the area have the money to maintain their buildings. The vacancy rate captures neighborhood disinvestment, since vacant buildings are often left without maintenance. We also collected data about the share of Black residents, but we used it only in our equity analysis and not as a predictor.
+
+```{r}
+#| label: acs
+#| output: false
+
+phl_tracts <- get_acs(
+  geography = "tract",
+  state = "PA",
+  county = "Philadelphia",
+  variables = c(
+    med_income    = "B19013_001",
+    housing_units = "B25002_001",
+    vacant_units  = "B25002_003",
+    pov_total     = "B17001_001",
+    pov_below     = "B17001_002",
+    total_pop     = "B02001_001",
+    black         = "B02001_003"
+  ),
+  year = 2022,
+  output = "wide",
+  geometry = TRUE
+) %>%
+  st_transform(crs_projected)
+
+phl_tracts <- phl_tracts %>%
+  mutate(med_income  = med_incomeE,
+         pct_vacant  = vacant_unitsE / housing_unitsE * 100,
+         pct_poverty = pov_belowE / pov_totalE * 100,
+         pct_black   = blackE / total_popE * 100) %>%
+  select(GEOID, med_income, pct_vacant, pct_poverty, pct_black)
+
+all_parcels <- st_join(all_parcels, phl_tracts, join = st_within, left = TRUE)
+
+# fill NAs with the train median
+income_NA <- median(all_parcels$med_income[all_parcels$split == "train"], na.rm = TRUE)
+all_parcels <- all_parcels %>% mutate(med_income = replace_na(med_income, income_NA))
+
+vacant_NA <- median(all_parcels$pct_vacant[all_parcels$split == "train"], na.rm = TRUE)
+all_parcels <- all_parcels %>% mutate(pct_vacant = replace_na(pct_vacant, vacant_NA))
+
+poverty_NA <- median(all_parcels$pct_poverty[all_parcels$split == "train"], na.rm = TRUE)
+all_parcels <- all_parcels %>% mutate(pct_poverty = replace_na(pct_poverty, poverty_NA))
+
+black_NA <- median(all_parcels$pct_black[all_parcels$split == "train"], na.rm = TRUE)
+all_parcels <- all_parcels %>% mutate(pct_black = replace_na(pct_black, black_NA))
+
+```
+
+```{r}
+#| label: m3
+train_set <- all_parcels %>% filter(split == "train")
+
+f3 <- became_unsafe ~ n_viol +  n_open + log1p(days_since_last) +  company +
+  building_age + I(building_age^2) + number_stories + log_livable_area +
+  med_income + pct_vacant + pct_poverty 
+
+m3 <- glm(f3, data = train_set, family = binomial)
+summary(m3)
+
+train_set$resid_m3 <- residuals(m3)
+
+mc <- moran.mc(train_set$resid_m3, w_knn, nsim = 499)
+mc$statistic
+mc$p.value
+
+model_log <- model_log %>%
+  add_row(model = "m3", added = "ACS",
+          cv_auc = cv_glm(f3, train_set)$results$ROC,
+          morans_i = mc$statistic,
+          moran_p = mc$p.value,
+          notes = "+ income, vacancy, poverty")
+
+model_log
+```
+
+The CV AUC for the `r model_log$added[model_log$model == "m3"]` model is `r round(model_log$cv_auc[model_log$model == "m3"], 3)`, and Moran's I is `r round(model_log$morans_i[model_log$model == "m3"], 3)`.
+
+We first added three neighborhood characteristics from the 2022 ACS 5-year estimates at the census tract level: median household income, the poverty rate, and the vacancy rate. Unfortunately, adding these variables did not improve our predictive power, but we decided to retain these variables because they are conceptually important.
+
+
+### Model 4: Neighborhood
+
+Our fourth model adds a neighborhood fixed effect. This variable captures differences between neighborhoods that our other variables do not measure directly, such as local geographic condition, neighborhood social connections, or long-term patterns of investment.
+
+```{r}
+#| label: m5
+nbhd <- st_read("https://raw.githubusercontent.com/opendataphilly/open-geo-data/master/philadelphia-neighborhoods/philadelphia-neighborhoods.geojson",
+                quiet = TRUE) %>%
+  st_transform(crs_projected)
+
+names(nbhd) <- tolower(names(nbhd))
+
+parcel_nbhd <- st_join(all_parcels, nbhd %>% select(mapname), join = st_within, left = TRUE)
+all_parcels$nbhd <- replace_na(parcel_nbhd$mapname, "Other")
+
+
+big_nbhd <- all_parcels %>%
+  st_drop_geometry() %>%
+  filter(split == "train") %>%
+  group_by(nbhd) %>%
+  summarise(n_cases = sum(became_unsafe)) %>%
+  filter(n_cases >= 10)
+
+all_parcels$nbhd <- ifelse(all_parcels$nbhd %in% big_nbhd$nbhd, all_parcels$nbhd, "Other")
+all_parcels$nbhd <- factor(all_parcels$nbhd)
+
+table(all_parcels$nbhd[all_parcels$split == "train"])
+
+train_set <- all_parcels %>% filter(split == "train")
+
+f4 <- became_unsafe ~ n_viol + n_open + log1p(days_since_last) + company +
+  building_age + I(building_age^2) + number_stories + log_livable_area +
+  med_income + pct_vacant + pct_poverty +  nbhd
+
+m4 <- glm(f4, data = train_set, family = binomial)
+summary(m4)
+
+train_set$resid_m4 <- residuals(m4)
+
+mc <- moran.mc(train_set$resid_m4, w_knn, nsim = 499)
+mc$statistic
+mc$p.value
+
+model_log <- model_log %>%
+  add_row(model = "m4", added = "Neighborhood",
+          cv_auc = cv_glm(f4, train_set)$results$ROC,
+          morans_i = mc$statistic,
+          moran_p = mc$p.value,
+          notes = "+ neighborhood fixed effect")
+
+model_log
+```
+
+The CV AUC for the `r model_log$added[model_log$model == "m4"]` model is `r round(model_log$cv_auc[model_log$model == "m4"], 3)`, and Moran's I is `r round(model_log$morans_i[model_log$model == "m4"], 3)`. Adding the neighborhood fixed effect improved our AUC compared to the previous model, but our second model was still the strongest model at this moment.
+
+
+### Model 5: Crime
+
+The next variable we explored was number of crimes reported within 500 feet of each property in the two years before the cutoff. Crime nearby can matter for two reasons: first, it signals disinvestment in the immediate surroundings; second, crime can directly damage buildings. Vacant or neglected properties can attract break-ins, vandalism, illegal dumping, and fires, which can quickly turn a building with minor problems into an unsafe one.
+
+We used a 500-foot buffer because it covers about one to two city blocks in Philadelphia, which captures the conditions on a property's block and the blocks next to it. We only counted crimes that happened before the cutoff, so the model does not use information from the outcome period. Like violations, crime reports reflect where police are active as well as where crime happens, so this variable may reflect policing patterns more than crime patterns themselves.
+
+```{r}
+crime_raw <- cached("incidents_part1_part2", carto_get("
+  SELECT text_general_code, dispatch_date, ucr_general,
+         ST_Y(the_geom) AS lat, ST_X(the_geom) AS lng
+  FROM incidents_part1_part2
+  WHERE dispatch_date >= '2020-01-01'")) #for some reason the date range isn't working
+
+crime_raw <- crime_raw |>
+  filter(dispatch_date < "2024-01-02")
+
+crime_raw <- crime_raw |>
+  filter(!is.na(lat),
+    !is.na(lng)
+  )
+
+crime_raw <- crime_raw |>
+  st_as_sf(coords = c("lng", "lat"), crs = 4326) %>%
+  st_transform(crs_projected)
+
+crime_train <- crime_raw |>
+  filter(as.Date(dispatch_date) >= train_start, as.Date(dispatch_date) < train_cutoff)
+
+crime_test <- crime_raw |>
+  filter(as.Date(dispatch_date) >= test_start, as.Date(dispatch_date) < test_cutoff)
+
+
+train_buffer <- st_buffer(train_set, 500)
+
+crime_hits_train <- st_intersects(train_buffer, crime_train)
+
+test_set <- all_parcels |>
+  filter(split == "test")
+
+test_buffer <- st_buffer(test_set, 500)
+
+crime_hits_test <- st_intersects(test_buffer, crime_test)
+
+train_set <- train_set |>
+  mutate(crime_count_500feet = lengths(crime_hits_train))
+
+test_set <- test_set |>
+  mutate(crime_count_500feet = lengths(crime_hits_test))
+
+all_parcels <- bind_rows(train_set, test_set)
+
+
+f5 <- became_unsafe ~ n_viol + n_open + log1p(days_since_last) + company +
+  building_age + I(building_age^2) + number_stories + log_livable_area +
+  med_income + pct_vacant + pct_poverty + nbhd + crime_count_500feet
+
+m5 <- glm(f5, data = train_set, family = binomial)
+summary(m5)
+
+train_set$resid_m5 <- residuals(m5)
+
+mc <- moran.mc(train_set$resid_m5, w_knn, nsim = 499)
+mc$statistic
+mc$p.value
+
+model_log <- model_log %>%
+  add_row(model = "m5", added = "Crimes",
+          cv_auc = cv_glm(f5, train_set)$results$ROC,
+          morans_i = mc$statistic,
+          moran_p = mc$p.value,
+          notes = "+ crimes within 500 ft")
+
+model_log
+```
+
+Adding crime slightly improved the cross-validated AUC, from r round(model_log$cv_auc[model_log$model == "m4"], 3) to r round(model_log$cv_auc[model_log$model == "m5"], 3). 
+
+
+### Model 6: Market Value
+
+Lastly, we decided to add property value as another variable in our model. Property value is logged due to the skewed distribution of values. 
+
+```{r}
+assess_raw <- cached("assessments", carto_get("
+  SELECT parcel_number, year, market_value
+  FROM assessments
+  WHERE year IN ('2020', '2021', '2022', '2023','2024')"))
+
+assess_train <- assess_raw %>%
+  filter(year >= 2020, year <= 2021) %>%
+  group_by(parcel_number) %>%
+  summarise(market_value = mean(market_value, na.rm = TRUE))
+
+
+assess_test <- assess_raw %>%
+  filter(year >= 2022, year <= 2023) %>%
+  group_by(parcel_number) %>%
+  summarise(market_value = mean(market_value, na.rm = TRUE))
+
+
+train_part <- all_parcels %>%
+  filter(split == "train") %>%
+  left_join(assess_train, by = c("opa_account_num" = "parcel_number"))
+
+test_part <- all_parcels %>%
+  filter(split == "test") %>%
+  left_join(assess_test, by = c("opa_account_num" = "parcel_number"))
+
+all_parcels <- rbind(train_part, test_part)
+
+
+all_parcels <- all_parcels %>% mutate(log_value = log1p(market_value))
+value_NA <- median(all_parcels$log_value[all_parcels$split == "train"], na.rm = TRUE)
+all_parcels <- all_parcels %>% mutate(log_value = replace_na(log_value, value_NA))
+```
+
+```{r}
+#| label: final 
+train_set <- all_parcels %>% filter(split == "train")
+test_set <- all_parcels %>% filter(split == "test")
+assess_raw %>% count(parcel_number, year) %>% filter(n > 1) %>% nrow()
+
+coords_train <- st_coordinates(train_set)
+w_knn <- nb2listw(knn2nb(knearneigh(coords_train, k = 5)), style = "W")
+
+f6 <- became_unsafe ~ n_viol + n_open + log1p(days_since_last) + company +
+  building_age + I(building_age^2) + number_stories + log_livable_area +
+  med_income + pct_vacant + pct_poverty + nbhd + crime_count_500feet + log_value
+ 
+m6 <- glm(f6, data = train_set, family = binomial)
+summary(m6)
+
+train_set$resid_m6 <- residuals(m6)
+
+mc <- moran.mc(train_set$resid_m6, w_knn, nsim = 499)
+mc$statistic
+mc$p.value
+
+model_log <- model_log %>%
+  add_row(model = "m6", added = "Market_value",
+          cv_auc = cv_glm(f6, train_set)$results$ROC,
+          morans_i = mc$statistic,
+          moran_p = mc$p.value,
+          notes = "+ market value")
+
+model_log
+
+train_set %>%
+  st_drop_geometry() %>%
+  mutate(value_group = ntile(log_value, 5)) %>%
+  group_by(value_group) %>%
+  summarise(rate = mean(became_unsafe), n = n())
+
+mean(train_set$market_value == 0, na.rm = TRUE)
+```
+
+Adding property value gave the highest cross-validated AUC of all our models, so we used Model 6 as our final model. 
+The coefficient on property value is positive, but the relationship is not simple. When we split properties into five equal groups by value, the share that became unsafe did not follow a simple pattern: it is highest in the second-lowest group (2.3%) and lowest in the second-highest group (1.0%). Property value still improves the model's ranking of properties, but its coefficient should not be read as "more expensive properties are more dangerous."
+
+## Examining Thresholds
+
+```{r}
+#| label: threshold-m6
+cv_final_new <- cv_glm(f6, train_set)
+cv_preds_new <- cv_final_new$pred %>% arrange(rowIndex)
+
+roc_cv_new <- roc(cv_preds_new$obs, cv_preds_new$yes, levels = c("no", "yes"))
+plot(roc_cv_new, print.auc = TRUE, main = "ROC Curve (10-fold CV)")
+
+# threshold 0.5
+pred_50_new <- factor(ifelse(cv_preds_new$yes >= 0.5, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_50_new, cv_preds_new$obs, positive = "yes")
+
+# threshold 0.1
+pred_10_new <- factor(ifelse(cv_preds_new$yes >= 0.1, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_10_new, cv_preds_new$obs, positive = "yes")
+
+# threshold 0.05
+pred_05_new <- factor(ifelse(cv_preds_new$yes >= 0.05, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_05_new, cv_preds_new$obs, positive = "yes")
+
+
+best_t_new <- coords(roc_cv_new, "best", ret = "threshold")$threshold
+best_t_new
+
+# threshold 0.015
+pred_015_new <- factor(ifelse(cv_preds_new$yes >= 0.015, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_015_new, cv_preds_new$obs, positive = "yes")
+
+```
+
+Because only 1.6% of properties became unsafe, the model's predicted probabilities are low for almost every property. At thresholds of 0.5 and 0.1, the model flags fewer than 100 properties and catches none of the new unsafe cases. At 0.05, it flags about 1,000 properties (2.5%) and catches 7.6% of new cases; 4.8% of the flagged properties became unsafe, about three times the base rate of 1.6%. The threshold that balances sensitivity and specificity (about 0.015) catches 63% of new cases, but it flags 35% of all properties, which is likely more than L&I could inspect. The right threshold therefore depends on how many properties the City has the capacity to follow up on, and on whether being flagged leads to support or to enforcement. We later determined that a threshold of 0.05 for company-owned properties and 0.015 for all other properties could help balance L&I's priorities given potential budget constraints.
+
+## Part 6: Testing our model on test data
+
+```{r}
+#| label: test
+
+# predict the test set with the model trained on the train set
+test_set$pred_prob <- predict(m6, newdata = st_drop_geometry(test_set), type = "response")
+
+roc_test <- roc(test_set$became_unsafe, test_set$pred_prob)
+plot(roc_test, print.auc = TRUE, main = "ROC Curve (Test)")
+ci.auc(roc_test)
+
+# observed outcome as yes/no
+test_obs <- factor(ifelse(test_set$became_unsafe == 1, "yes", "no"), levels = c("yes", "no"))
+
+# threshold 0.5
+pred_50_test <- factor(ifelse(test_set$pred_prob >= 0.5, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_50_test, test_obs, positive = "yes")
+
+# threshold 0.1
+pred_10_test <- factor(ifelse(test_set$pred_prob >= 0.1, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_10_test, test_obs, positive = "yes")
+
+# threshold 0.05
+pred_05_test <- factor(ifelse(test_set$pred_prob >= 0.05, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_05_test, test_obs, positive = "yes")
+
+# threshold 0.015
+pred_015_test <- factor(ifelse(test_set$pred_prob >= 0.015, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_015_test, test_obs, positive = "yes")
+
+# threshold chosen on the TRAIN set
+pred_best_test <- factor(ifelse(test_set$pred_prob >= best_t_new, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(pred_best_test, test_obs, positive = "yes")
+```
+
+We then tested the final model on the 2024–2025 period, i.e. the test data. The test AUC is 0.717, similar to the cross-validated AUC on the training data, which suggests that the model still works on a later period. At a threshold of 0.05, the model flags 3.1% of properties, with a sensitivity of 12.1% and a specificity of 96.3%. Among the flagged properties, 4.4% became unsafe, about 3.4 times the base rate of 1.3%. At a threshold of 0.015, sensitivity rises to 73%, but specificity falls to 60.8%, and the model flags about 40% of all properties.
+
+### Result Map for threshold of 0.015
+
+```{r}
+#| label: result-map
+test_set <- test_set %>%
+  mutate(result = case_when(
+    pred_015_test == "yes" & became_unsafe == 1 ~ "Correctly flagged",
+    pred_015_test == "yes" & became_unsafe == 0 ~ "False alarm",
+    pred_015_test == "no"  & became_unsafe == 1 ~ "Missed",
+    TRUE                                       ~ "Correctly not flagged"
+  ))
+
+ggplot(test_set %>% filter(result != "Correctly not flagged")) +
+  geom_sf(data = phl_boundary, fill = NA, color = "grey30", linewidth = 0.5) +
+  geom_sf(aes(color = result), size = 0.3, alpha = 0.6) +
+  scale_color_manual(values = c("Correctly flagged" = "forestgreen",
+                                "False alarm"       = "goldenrod1",
+                                "Missed"            = "indianred2")) +
+  labs(title = "Where the Model Is Right and Wrong (Test Period, threshold = 0.015)", color = NULL) +
+  theme_void()
+```
+
+### Specifying a different threshold for company-owned properties.
+
+```{r}
+#test on train set
+comp_train <- train_set |>
+  filter(company == 1)
+
+comp_train$pred_prob <- predict(m6, newdata = st_drop_geometry(comp_train), type = "response")
+
+roc_test_Comp <- roc(comp_train$became_unsafe, comp_train$pred_prob)
+plot(roc_test_Comp, print.auc = TRUE, main = "ROC Curve (train)")
+ci.auc(roc_test_Comp)
+
+# observed outcome as yes/no
+comp_train_obs <- factor(ifelse(comp_train$became_unsafe == 1, "yes", "no"), levels = c("yes", "no"))
+
+# threshold 0.5
+comp_train_t5 <- factor(ifelse(comp_train$pred_prob >= 0.5, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(comp_train_t5, comp_train_obs, positive = "yes")
+
+# threshold 0.1
+comp_train_t1 <- factor(ifelse(comp_train$pred_prob >= 0.1, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(comp_train_t1, comp_train_obs, positive = "yes")
+
+# threshold 0.05
+comp_train_t05 <- factor(ifelse(comp_train$pred_prob >= 0.05, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(comp_train_t05, comp_train_obs, positive = "yes")
+
+# threshold chosen on the TRAIN set
+comp_train_best <- factor(ifelse(comp_train$pred_prob >= best_t_new, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(comp_train_best, comp_train_obs, positive = "yes")
+
+```
+ 
+
+```{r}
+comp_test <- test_set |>
+  filter(company == 1)
+
+comp_test$pred_prob <- predict(m6, newdata = st_drop_geometry(comp_test), type = "response")
+
+roc_comp_test <- roc(comp_test$became_unsafe, comp_test$pred_prob)
+plot(roc_comp_test, print.auc = TRUE, main = "ROC Curve (Company-owned, Test)")
+ci.auc(roc_comp_test)
+
+
+comp_test_obs <- factor(ifelse(comp_test$became_unsafe == 1, "yes", "no"), levels = c("yes", "no"))
+
+# threshold 0.5
+comp_test_t5 <- factor(ifelse(comp_test$pred_prob >= 0.5, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(comp_test_t5, comp_test_obs, positive = "yes")
+
+# threshold 0.1
+comp_test_t1 <- factor(ifelse(comp_test$pred_prob >= 0.1, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(comp_test_t1, comp_test_obs, positive = "yes")
+
+# threshold 0.05
+comp_test_t05 <- factor(ifelse(comp_test$pred_prob >= 0.05, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(comp_test_t05, comp_test_obs, positive = "yes")
+
+# threshold chosen on the TRAIN set
+comp_test_best <- factor(ifelse(comp_test$pred_prob >= best_t_new, "yes", "no"), levels = c("yes", "no"))
+confusionMatrix(comp_test_best, comp_test_obs, positive = "yes")
+```
+
+We also checked how well the model works for company-owned properties only. On this group, the model performs worse than on all properties: the test AUC is 0.68, compared with 0.71 for the full test set. At a threshold of 0.05, sensitivity is 17.5% and specificity is 92%.6.
+
+Because of this, our separate threshold for company-owned properties is a policy choice rather than a result of the model working better for this group. We used a higher threshold (0.05) for company-owned properties and a lower threshold (0.015) for other properties because we believe the City should focus its limited support on individual homeowners, who are less likely to have the resources to fix their buildings on their own. Companies are still flagged when their predicted risk is high.
+
+```{r}
+#| label: result-map-two-thresholds
+
+# two thresholds (change here if needed)
+t_company <- 0.05    
+t_other   <- 0.015   
+
+test_set <- test_set %>%
+  mutate(flagged = ifelse(
+           (company == 1 & pred_prob >= t_company) |
+           (company == 0 & pred_prob >= t_other), "yes", "no"),
+         result = case_when(
+           flagged == "yes" & became_unsafe == 1 ~ "Correctly flagged",
+           flagged == "yes" & became_unsafe == 0 ~ "False alarm",
+           flagged == "no"  & became_unsafe == 1 ~ "Missed",
+           TRUE                                  ~ "Correctly not flagged"
+         ))
+
+confusionMatrix(factor(test_set$flagged, levels = c("yes", "no")),
+                test_obs, positive = "yes")
+
+test_map <- test_set %>%
+  filter(result != "Correctly not flagged") %>%
+  mutate(result = factor(result, levels = c("Correctly flagged", "Missed", "False alarm")))
+
+ggplot() +
+  geom_sf(data = phl_boundary, fill = "grey97", color = "grey30", linewidth = 0.4) +
+  geom_sf(data = test_map, aes(color = result), size = 0.3, alpha = 0.6, show.legend = FALSE) +
+  scale_color_manual(values = c("Correctly flagged" = "forestgreen",
+                                "Missed"            = "indianred2",
+                                "False alarm"       = "goldenrod1")) +
+  facet_wrap(~ result) +
+  labs(title = "Where the Model Is Right and Wrong (Test Period)",
+       subtitle = "Threshold: 0.05 for company-owned, 0.015 for other properties") +
+  theme_void() +
+  theme(strip.text = element_text(size = 11, face = "bold"))
+```
+
+### Who wins, who loses
+
+```{r}
+test_set %>%
+  st_drop_geometry() %>%
+  mutate(pred_yes = ifelse(flagged == "yes", 1, 0),
+         tract_group = ifelse(pct_black >= 50, "Majority Black", "Not majority Black")) %>%
+  group_by(tract_group) %>%
+  summarise(parcels = n(),
+            unsafe_rate = mean(became_unsafe),
+            flagged_rate = mean(pred_yes),
+            sensitivity = sum(pred_yes == 1 & became_unsafe == 1) / sum(became_unsafe == 1),
+            false_pos_rate = sum(pred_yes == 1 & became_unsafe == 0) / sum(became_unsafe == 0))
+```
+
+Although race is not a variable in our model, its results differ sharply between majority-Black census tracts and other tracts. In the test period, properties in majority-Black tracts were somewhat more likely to become unsafe (1.6% compared with 1.0%), but they were flagged about twice as often (30% compared with 15%). As a result, the false positive rate is twice as high in majority-Black tracts: 30% of properties there that did not become unsafe were still flagged, compared with 15% elsewhere. At the same time, the model catches more of the properties that do become unsafe in majority-Black tracts (sensitivity of 53% compared with 33%).
+
+This gap appears even without race in the model, because variables such as vacancy, neighborhood, and past violations are closely linked to where Black residents live and to where L&I has historically focused its inspections.
+
+Who wins and who loses depends on how the City uses the list. If being flagged leads to fines or stricter enforcement, owners in majority-Black neighborhoods would carry twice the burden of false alarms. If being flagged leads to support, such as outreach and referrals to home repair programs, these neighborhoods would receive more help, and the main risk would instead be that unsafe buildings in other areas, such as Northeast Philadelphia, are more likely to be missed. For this reason, we recommend that the model be used only to direct support, not enforcement, and that the City check these error rates by neighborhood every year.
+
+## Part 7: Limitations
+
+First, our data reflects enforcement, not actual building conditions. Only 1,255 properties (train and test combined) became Unsafe, Imminently Dangerous, or Hazardous, about 1 to 1.5% of all properties, so the model has few positive cases to learn from. In addition, violations are only recorded when an inspector visits, often after a complaint. Areas with more complaints or inspections may look more at risk than they really are, and the model can repeat this pattern.
+
+Second, our model only covers properties already known to L&I. We only include properties with at least one violation in the two years before the cutoff. Many buildings are designated unsafe on their first inspection and have no earlier record, so our model cannot flag a building that has never been inspected.
+
+Third, some of our data has smaller issues. OPA building characteristics reflect conditions at the time the data was retrieved, not the conditions at the cutoff date we chose. Company ownership is based on the owner's name, so some owners may be misclassified. We also grouped neighborhoods using the number of unsafe cases in the training data, which may make the cross-validated AUC slightly optimistic, although the test results are not affected.
+
+Finally, our model produces many false positives. Under our two-threshold rule, we catch almost half of the buildings that became unsafe in the test period and specificity is only about 76%, so the City would end up inspecting many buildings that are not actually unsafe. For this reason, we recommend that a high-risk score lead to support, such as an outreach visit or a referral to a home repair program, rather than fines. This is especially important for individual homeowners, who are flagged more often under our rule.
+
+### Team Contributions
+
+| Name | Main contribution|
+| --- | ---: |
+|Luca  | Looked at some variables independently; reviewed file before submission; contributed slides |
+|Jonah | Looked at some variables independently; added some document text; contributed slides   |
+|Rita  | Looked at some variables independently and conducted most of the coding; contributed slides |
+|Ryska | Added some document text; contributed slides |
+
